@@ -12,6 +12,7 @@ acid = "7bac8bcf0f4022f5de4b9ab0cd6dcd306d464f2e"
 sortix = "a9a7b87cc1f3b24e4f42c724ee1bb7f686157134"
 cases = {
     "acid/efault": (acid, "src/memory.rs", "write fd 1, 0xdeadbeef, 0xfeedface", "EFAULT"),
+    "relibc/unistd/pipe": (None, "tests/unistd/pipe.c", "inherited pipe endpoints, 12 bytes, EOF", "pipe.stdout"),
     "relibc/unistd/write": (None, "tests/unistd/write.c", "fd 1, 13 bytes", "write.stdout"),
     "relibc/time/gettimeofday": (None, "tests/time/gettimeofday.c", "CLOCK_REALTIME", "valid usec"),
     "relibc/sys_mman/mmap": (None, "tests/sys_mman/mmap.c", "one and four pages", "hole and intact neighbors"),
@@ -93,8 +94,8 @@ def main():
                               cwd=kernel, stdout=out, stderr=subprocess.STDOUT).returncode
     lines = log.read_bytes().splitlines(keepends=True)
     ok = code == 0 and lines.count(b"Redox program exit OK\n") == 1
-    if expected == "write.stdout":
-        stdout = (kernel / "relibc/tests/expected/unistd/write.stdout").read_bytes()
+    if expected in ("write.stdout", "pipe.stdout"):
+        stdout = (kernel / "relibc/tests/expected/unistd" / expected).read_bytes()
         ok = ok and lines.count(stdout) == 2
     record.update(exit_code=code, status="passed" if ok else "failed",
                   timed_out=code == 124, actual=[x.decode().strip() for x in lines if x.startswith(b"Redox ")])
