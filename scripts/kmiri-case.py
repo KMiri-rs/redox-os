@@ -51,6 +51,16 @@ def main():
                             changes=git(path, "status", "--porcelain").splitlines())
     for path in [kernel / "kmiri.toml", kernel / "kmiri.sh", kernel.parent / "user-programs/redox/console.rs"]:
         record[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    programs = kernel.parent / "user-programs"
+    config = kernel / "config.toml"
+    inputs = [kernel / "kmiri.toml", kernel / "kmiri.sh", kernel / "Cargo.lock",
+              kernel / "Cargo.toml", config if config.exists() else kernel / "config.toml.example",
+              kernel / "relibc/src/platform/redox/calls.rs", Path(__file__).resolve(),
+              repo / "config/auto-test.toml"]
+    for crate in (programs / "redox", programs / "kmiri-user"):
+        inputs.extend([crate / "Cargo.toml", *crate.glob("*.rs"), *(crate / "src").rglob("*.rs")])
+    record["sha256"] = {str(path.relative_to(kernel.parent)): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in sorted(inputs)}
     record["target"] = "x86_64-unknown-linux-gnu"
     record["features"] = ["kmiri"]
     record["rustc"] = subprocess.check_output(["rustc", "-Vv"], cwd=kernel, text=True).strip()
