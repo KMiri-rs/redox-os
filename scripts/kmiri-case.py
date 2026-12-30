@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import tomllib
@@ -28,13 +30,72 @@ def git(path, *args):
     return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
 
 
+# Evidence is generated at the original header and Redox PAL entries.
+# A passing bootstrap alone cannot distinguish a fallback to the old client.
+paths = {
+    "relibc/unistd/write": "unistd::write redox::write",
+    "relibc/time/gettimeofday": "sys_time::gettimeofday redox::gettimeofday stdio::printf",
+    "relibc/sys_mman/mmap": "sys_mman::mmap redox::mmap sys_mman::munmap redox::munmap",
+    "relibc/fcntl/create": "fcntl::creat fcntl::open redox::openat unistd::write redox::write unistd::close redox::close",
+    "relibc/unistd/fsync": "fcntl::open redox::openat unistd::fsync redox::fsync unistd::close redox::close",
+    "relibc/unistd/ftruncate": "fcntl::creat redox::openat unistd::ftruncate redox::ftruncate unistd::truncate unistd::close redox::close",
+    "relibc/unistd/dup": "unistd::dup redox::fcntl unistd::dup2 redox::dup2 stdio::printf",
+    "relibc/unistd/pipe": "unistd::pipe redox::pipe2 unistd::write redox::write unistd::read redox::read stdio::printf",
+}
+
+
+# Require the operation under test, not just an unrelated bootstrap syscall.
+# Values follow Redox syscall/src/number.rs.
+operations = {
+    "relibc/unistd/write": (0x21000004, 1),
+    "relibc/time/gettimeofday": (265, 1),
+    "relibc/sys_mman/mmap": (0x21000384, 2),
+    "relibc/fcntl/create": (0x101003DA, 1),
+    "relibc/unistd/fsync": (0x2300CA11, 1),
+    "relibc/unistd/ftruncate": (0x2300CA11, 2),
+    "relibc/unistd/dup": (0x201000DC, 1),
+    "relibc/unistd/pipe": (0x21000004, 1),
+}
+
+
+def audit(case, data, stdout):
+    rounds = []
+    for part in data.split(b"Redox frames after exit:")[:-1]:
+        hits = re.findall(rb"^\[relibc\] (\w+::\w+)$", part, re.M)
+        entries = [h.decode() for h in hits]
+        missing = sorted(set(paths[case].split()) - set(entries))
+        # A synchronous debug write prints its bytes between entry and
+        # return. Scheme replies on the server's fd 1 use a different buffer.
+        writes = re.findall(rb"syscall 553648132\(0x1, 0x1700, [^\n]+\n"
+                            rb"(.*?)\[kmiri user\] flow \d+: 553648132 returned (-?\d+)", part, re.S)
+        captured = b"".join(b for b, n in writes if int(n) > 0 and b"[kmiri user]" not in b)
+        output_ok = captured == stdout if stdout is not None else None
+        if case == "relibc/time/gettimeofday":
+            output_ok = re.fullmatch(rb"[0-9]+: [0-9]{1,6}\n", captured) is not None
+        nr, minimum = operations[case]
+        # Exclude initial capability setup and calls made before the first ABI hit.
+        body = part.partition(b"[relibc] ")[2]
+        calls = re.findall(rb"^\[kmiri user\] flow \d+: syscall (\d+)\(", body, re.M)
+        count = calls.count(str(nr).encode())
+        rounds.append(dict(entries=entries, missing=missing, stdout_hex=captured.hex(),
+                           output_ok=output_ok, syscall=nr, calls=count,
+                           kernel=count >= minimum and b"Redox user syscalls OK" in body))
+    return rounds, len(rounds) == 2 and all(
+        not r["missing"] and r["kernel"] and r["output_ok"] is not False for r in rounds)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=cases)
     parser.add_argument("output", type=Path, help="new result directory")
+    parser.add_argument("--libc", choices=["original", "syscall"], default="syscall",
+                        help="run the original Rust relibc entry points or the syscall control")
     parser.add_argument("--skip", metavar="REASON", help="record an explicit skip without executing")
     parser.add_argument("--timeout", type=int, default=900, help="seconds including compilation")
     args = parser.parse_args()
+    original = args.libc == "original"
+    if original and args.case not in paths:
+        parser.error("original relibc mode requires a translated relibc test")
     if args.timeout < 1:
         parser.error("timeout must be positive")
     cfg = tomllib.loads((repo / "config/auto-test.toml").read_text())
@@ -69,17 +130,34 @@ def main():
     inputs = [kernel / "kmiri.toml", kernel / "kmiri.sh", kernel / "Cargo.lock",
               kernel / "Cargo.toml", config if config.exists() else kernel / "config.toml.example",
               kernel / "relibc/src/platform/redox/calls.rs", Path(__file__).resolve(),
-              repo / "config/auto-test.toml"]
+              repo / "config/auto-test.toml", kernel / "src/startup/memory/kmiri/user.rs",
+              kernel / "src/allocator/linked_list.rs"]
     for crate in (programs / "redox", programs / "kmiri-user"):
         inputs.extend([crate / "Cargo.toml", *crate.glob("*.rs"), *(crate / "src").rglob("*.rs")])
     if live:
         service = kernel / "redoxfs/kmiri-service"
         inputs.extend([programs / "redox/live/Cargo.toml", kernel / "redoxfs/Cargo.lock",
                        service / "Cargo.toml", *service.glob("*.rs")])
+    record["libc_mode"] = args.libc
+    if original:
+        libc = kernel / "relibc"
+        inputs.extend([libc / source, libc / "Cargo.toml", libc / "Cargo.lock"])
+        for crate in (libc / "redox-rt", libc / "generic-rt", libc / "redox-ioctl",
+                      libc / "dlmalloc-rs", kernel / "syscall"):
+            inputs.extend([crate / "Cargo.toml", *(crate / "src").rglob("*.rs")])
+        inputs.extend((libc / "src").rglob("*.rs"))
+        inputs.extend(p for p in (libc / "kmiri").iterdir() if p.is_file())
+        reference = libc / "tests/expected" / (args.case.split("/", 1)[1] + ".stdout")
+        stdout = reference.read_bytes() if reference.exists() else None
+        if reference.exists():
+            inputs.append(reference)
+        record["required_entries"] = paths[args.case].split()
     record["sha256"] = {str(path.relative_to(kernel.parent)): digest(path)
                         for path in sorted(inputs)}
     record["target"] = "x86_64-unknown-linux-gnu"
     record["features"] = ["kmiri", "redox-console/live"] if live else ["kmiri"]
+    if original:
+        record["features"].append("redox-console/original")
     record["rustc"] = subprocess.check_output(["rustc", "-Vv"], cwd=kernel, text=True).strip()
     record["kmiri"] = git(kernel.parent / "kmiri", "rev-parse", "HEAD")
     record["timeout_seconds"] = args.timeout
@@ -100,12 +178,21 @@ def main():
     with log.open("wb") as out:
         code = subprocess.run(["timeout", "-k", "10", str(args.timeout), "bash", "-c",
                                runner_bytes, "./kmiri.sh", "program", args.case],
-                              cwd=kernel, stdout=out, stderr=subprocess.STDOUT).returncode
+                              cwd=kernel, env=dict(os.environ, REDOX_LIBC_MODE=args.libc),
+                              stdout=out, stderr=subprocess.STDOUT).returncode
     lines = log.read_bytes().splitlines(keepends=True)
     ok = code == 0 and lines.count(b"Redox program exit OK\n") == 1
     if expected in ("write.stdout", "pipe.stdout"):
         stdout = (kernel / "relibc/tests/expected/unistd" / expected).read_bytes()
         ok = ok and lines.count(stdout) == 2
+    if original:
+        record["rounds"], matched = audit(args.case, log.read_bytes(), stdout)
+        record["actual_path"] = "relibc" if matched else "unverified"
+        ok = ok and matched
+        # Only translations reviewed against the original source get a grade.
+        reviewed = {"relibc/unistd/write", "relibc/fcntl/create", "relibc/unistd/ftruncate",
+                    "relibc/unistd/fsync", "relibc/time/gettimeofday"}
+        record["audit_level"] = ("L1" if args.case in reviewed else "pending") if ok else None
     record.update(exit_code=code, status="passed" if ok else "failed",
                   timed_out=code == 124, actual=[x.decode().strip() for x in lines if x.startswith(b"Redox ")])
     save()
