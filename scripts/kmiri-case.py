@@ -49,8 +49,15 @@ def main():
                        ("redoxfs", kernel / "redoxfs"), ("programs", kernel.parent)]:
         record[name] = dict(commit=git(path, "rev-parse", "HEAD"),
                             changes=git(path, "status", "--porcelain").splitlines())
+    # Run exactly the script fingerprinted below. A boot can outlast edits to kmiri.sh.
+    script = kernel / "kmiri.sh"
+    runner_bytes = script.read_bytes()
+
+    def digest(path):
+        return hashlib.sha256(runner_bytes if path == script else path.read_bytes()).hexdigest()
+
     for path in [kernel / "kmiri.toml", kernel / "kmiri.sh", kernel.parent / "user-programs/redox/console.rs"]:
-        record[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        record[path.name] = digest(path)
     programs = kernel.parent / "user-programs"
     config = kernel / "config.toml"
     inputs = [kernel / "kmiri.toml", kernel / "kmiri.sh", kernel / "Cargo.lock",
@@ -59,7 +66,7 @@ def main():
               repo / "config/auto-test.toml"]
     for crate in (programs / "redox", programs / "kmiri-user"):
         inputs.extend([crate / "Cargo.toml", *crate.glob("*.rs"), *(crate / "src").rglob("*.rs")])
-    record["sha256"] = {str(path.relative_to(kernel.parent)): hashlib.sha256(path.read_bytes()).hexdigest()
+    record["sha256"] = {str(path.relative_to(kernel.parent)): digest(path)
                         for path in sorted(inputs)}
     record["target"] = "x86_64-unknown-linux-gnu"
     record["features"] = ["kmiri"]
@@ -81,7 +88,8 @@ def main():
         save()
         return 2
     with log.open("wb") as out:
-        code = subprocess.run(["timeout", "-k", "10", str(args.timeout), "./kmiri.sh", "program", args.case],
+        code = subprocess.run(["timeout", "-k", "10", str(args.timeout), "bash", "-c",
+                               runner_bytes, "./kmiri.sh", "program", args.case],
                               cwd=kernel, stdout=out, stderr=subprocess.STDOUT).returncode
     lines = log.read_bytes().splitlines(keepends=True)
     ok = code == 0 and lines.count(b"Redox program exit OK\n") == 1
