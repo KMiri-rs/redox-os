@@ -12,6 +12,10 @@ acid = "7bac8bcf0f4022f5de4b9ab0cd6dcd306d464f2e"
 sortix = "a9a7b87cc1f3b24e4f42c724ee1bb7f686157134"
 cases = {
     "acid/efault": (acid, "src/memory.rs", "write fd 1, 0xdeadbeef, 0xfeedface", "EFAULT"),
+    "relibc/fcntl/create": (None, "tests/fcntl/create.c", "creat create.out with mode 0755", "write and read back 13 bytes"),
+    "relibc/unistd/dup": (None, "tests/unistd/dup.c", "duplicate reader and redirect fd 1", "shared offset and redirected bytes survive close"),
+    "relibc/unistd/fsync": (None, "tests/unistd/fsync.c", "open existing file read-write", "fsync returns 0 and contents survive reopen"),
+    "relibc/unistd/ftruncate": (None, "tests/unistd/ftruncate.c", "extend ftruncate.out to 100 bytes", "100 zero bytes, EOF and read-only EBADF"),
     "relibc/unistd/pipe": (None, "tests/unistd/pipe.c", "inherited pipe endpoints, 12 bytes, EOF", "pipe.stdout"),
     "relibc/unistd/write": (None, "tests/unistd/write.c", "fd 1, 13 bytes", "write.stdout"),
     "relibc/time/gettimeofday": (None, "tests/time/gettimeofday.c", "CLOCK_REALTIME", "valid usec"),
@@ -39,12 +43,13 @@ def main():
     runner = {"acid": "acid-runner", "relibc": "bash /usr/share/relibc-tests/run.sh", "os-test": "os-test-runner"}[package]
     recipes = "relibc-tests" if package == "relibc" else package
     revision, source, inputs, expected = cases[args.case]
+    live = args.case in ("relibc/fcntl/create", "relibc/unistd/dup", "relibc/unistd/fsync", "relibc/unistd/ftruncate")
     args.output.mkdir(parents=True, exist_ok=False)
     log = args.output.resolve() / "console.log"
     record = dict(case=args.case, mode="Rust equivalent", seed=0, source=source,
                   revision=revision or git(kernel / "relibc", "rev-parse", "HEAD"),
                   recipes=[f"recipes/tests/{recipes}{suffix}/recipe.toml" for suffix in ("", "-bins")],
-                  runner=runner, line=lines.index(runner) + 1, requires="single BSP and debug scheme",
+                  runner=runner, line=lines.index(runner) + 1, requires="single BSP and live RedoxFS" if live else "single BSP and debug scheme",
                   inputs=inputs, expected=expected, log=str(log), status="not run")
     for name, path in [("kernel", kernel), ("redox-os", repo), ("relibc", kernel / "relibc"),
                        ("redoxfs", kernel / "redoxfs"), ("programs", kernel.parent)]:
@@ -67,10 +72,14 @@ def main():
               repo / "config/auto-test.toml"]
     for crate in (programs / "redox", programs / "kmiri-user"):
         inputs.extend([crate / "Cargo.toml", *crate.glob("*.rs"), *(crate / "src").rglob("*.rs")])
+    if live:
+        service = kernel / "redoxfs/kmiri-service"
+        inputs.extend([programs / "redox/live/Cargo.toml", kernel / "redoxfs/Cargo.lock",
+                       service / "Cargo.toml", *service.glob("*.rs")])
     record["sha256"] = {str(path.relative_to(kernel.parent)): digest(path)
                         for path in sorted(inputs)}
     record["target"] = "x86_64-unknown-linux-gnu"
-    record["features"] = ["kmiri"]
+    record["features"] = ["kmiri", "redox-console/live"] if live else ["kmiri"]
     record["rustc"] = subprocess.check_output(["rustc", "-Vv"], cwd=kernel, text=True).strip()
     record["kmiri"] = git(kernel.parent / "kmiri", "rev-parse", "HEAD")
     record["timeout_seconds"] = args.timeout
