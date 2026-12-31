@@ -33,13 +33,15 @@ def git(path, *args):
 # Evidence is generated at the original header and Redox PAL entries.
 # A passing bootstrap alone cannot distinguish a fallback to the old client.
 paths = {
+    "acid/efault": "syscall::syscall3",
+    "os-test/basic/time/clock_gettime": "time::clock_gettime redox::clock_gettime",
     "relibc/unistd/write": "unistd::write redox::write",
     "relibc/time/gettimeofday": "sys_time::gettimeofday redox::gettimeofday stdio::printf",
-    "relibc/sys_mman/mmap": "sys_mman::mmap redox::mmap sys_mman::munmap redox::munmap",
+    "relibc/sys_mman/mmap": "sys_mman::mmap redox::mmap sys_mman::madvise redox::madvise sys_mman::munmap redox::munmap stdio::printf stdio::puts",
     "relibc/fcntl/create": "fcntl::creat fcntl::open redox::openat unistd::write redox::write unistd::close redox::close",
     "relibc/unistd/fsync": "fcntl::open redox::openat unistd::fsync redox::fsync unistd::close redox::close",
     "relibc/unistd/ftruncate": "fcntl::creat redox::openat unistd::ftruncate redox::ftruncate unistd::truncate unistd::close redox::close",
-    "relibc/unistd/dup": "unistd::dup redox::fcntl unistd::dup2 redox::dup2 stdio::printf",
+    "relibc/unistd/dup": "fcntl::creat fcntl::open unistd::dup redox::fcntl unistd::dup2 redox::dup2 stdio::printf unistd::close",
     "relibc/unistd/pipe": "unistd::pipe redox::pipe2 unistd::write redox::write unistd::read redox::read stdio::printf",
 }
 
@@ -47,21 +49,48 @@ paths = {
 # Require the operation under test, not just an unrelated bootstrap syscall.
 # Values follow Redox syscall/src/number.rs.
 operations = {
+    "acid/efault": (0x21000004, 1),
+    "os-test/basic/time/clock_gettime": (265, 1),
     "relibc/unistd/write": (0x21000004, 1),
     "relibc/time/gettimeofday": (265, 1),
     "relibc/sys_mman/mmap": (0x21000384, 2),
     "relibc/fcntl/create": (0x101003DA, 1),
     "relibc/unistd/fsync": (0x2300CA11, 1),
     "relibc/unistd/ftruncate": (0x2300CA11, 2),
-    "relibc/unistd/dup": (0x201000DC, 1),
+    "relibc/unistd/dup": (0x201003DC, 1),
     "relibc/unistd/pipe": (0x21000004, 1),
 }
 
 
+def operation_count(case, body, nr):
+    # For raw addresses, match the return on the same user flow. A setup
+    # write, another clock or a filetable capability dup is not the probe.
+    probes = {
+        "acid/efault": (b"0x1, 0xdeadbeef, 0xfeedface,", -14),
+        "os-test/basic/time/clock_gettime": (b"0x4, 0x1700,", 0),
+        "relibc/unistd/dup": (b"0x4, 0x1700, 0x0, 0x5,", 5),
+    }
+    if case in probes:
+        args, result = probes[case]
+        number = str(nr).encode()
+        pattern = (rb"^\[kmiri user\] flow (\d+): syscall " + number + rb"\(" + re.escape(args)
+                   + rb"[^\n]+\n\[kmiri user\] flow \1: " + number
+                   + rb" returned " + str(result).encode() + rb"$")
+        return len(re.findall(pattern, body, re.M))
+    calls = re.findall(rb"^\[kmiri user\] flow \d+: syscall (\d+)\(", body, re.M)
+    if case == "relibc/sys_mman/mmap" and calls.count(b"536871004") != 2:  # SYS_FUNMAP
+        return 0
+    if case == "relibc/unistd/pipe":
+        # The parent's printf also writes, but only the child sends 12 bytes on fd 4.
+        return body.count(b"syscall 553648132(0x4, 0x1700, 0xc,")
+    return calls.count(str(nr).encode())
+
+
 def audit(case, data, stdout):
+    prefix = b"[user-abi] " if case == "acid/efault" else b"[relibc] "
     rounds = []
     for part in data.split(b"Redox frames after exit:")[:-1]:
-        hits = re.findall(rb"^\[relibc\] (\w+::\w+)$", part, re.M)
+        hits = re.findall(rb"^" + re.escape(prefix) + rb"(\w+::\w+)$", part, re.M)
         entries = [h.decode() for h in hits]
         missing = sorted(set(paths[case].split()) - set(entries))
         # A synchronous debug write prints its bytes between entry and
@@ -74,9 +103,8 @@ def audit(case, data, stdout):
             output_ok = re.fullmatch(rb"[0-9]+: [0-9]{1,6}\n", captured) is not None
         nr, minimum = operations[case]
         # Exclude initial capability setup and calls made before the first ABI hit.
-        body = part.partition(b"[relibc] ")[2]
-        calls = re.findall(rb"^\[kmiri user\] flow \d+: syscall (\d+)\(", body, re.M)
-        count = calls.count(str(nr).encode())
+        body = part.partition(prefix)[2]
+        count = operation_count(case, body, nr)
         rounds.append(dict(entries=entries, missing=missing, stdout_hex=captured.hex(),
                            output_ok=output_ok, syscall=nr, calls=count,
                            kernel=count >= minimum and b"Redox user syscalls OK" in body))
@@ -89,13 +117,13 @@ def main():
     parser.add_argument("case", choices=cases)
     parser.add_argument("output", type=Path, help="new result directory")
     parser.add_argument("--libc", choices=["original", "syscall"], default="syscall",
-                        help="run the original Rust relibc entry points or the syscall control")
+                        help="run the original library API (raw Redox ABI for ACID) or the syscall control")
     parser.add_argument("--skip", metavar="REASON", help="record an explicit skip without executing")
     parser.add_argument("--timeout", type=int, default=900, help="seconds including compilation")
     args = parser.parse_args()
     original = args.libc == "original"
     if original and args.case not in paths:
-        parser.error("original relibc mode requires a translated relibc test")
+        parser.error("no original libc path for this test")
     if args.timeout < 1:
         parser.error("timeout must be positive")
     cfg = tomllib.loads((repo / "config/auto-test.toml").read_text())
@@ -141,7 +169,9 @@ def main():
     record["libc_mode"] = args.libc
     if original:
         libc = kernel / "relibc"
-        inputs.extend([libc / source, libc / "Cargo.toml", libc / "Cargo.lock"])
+        inputs.extend([libc / "Cargo.toml", libc / "Cargo.lock"])
+        if package == "relibc":
+            inputs.append(libc / source)
         for crate in (libc / "redox-rt", libc / "generic-rt", libc / "redox-ioctl",
                       libc / "dlmalloc-rs", kernel / "syscall"):
             inputs.extend([crate / "Cargo.toml", *(crate / "src").rglob("*.rs")])
@@ -149,6 +179,14 @@ def main():
         inputs.extend(p for p in (libc / "kmiri").iterdir() if p.is_file())
         reference = libc / "tests/expected" / (args.case.split("/", 1)[1] + ".stdout")
         stdout = reference.read_bytes() if reference.exists() else None
+        if args.case == "relibc/sys_mman/mmap":
+            # No .stdout fixture. Match the literal lines in tests/sys_mman/mmap.c.
+            messages = re.findall(rb'puts\("([^"]+)"\);', (libc / source).read_bytes())
+            if len(messages) != 8:
+                raise ValueError("review mmap output after upstream puts changes")
+            stdout = b"Page size: 4096\n" + b"".join(line + b"\n" for line in messages)
+        if package in ("os-test", "acid"):
+            stdout = b""
         if reference.exists():
             inputs.append(reference)
         record["required_entries"] = paths[args.case].split()
@@ -187,7 +225,8 @@ def main():
         ok = ok and lines.count(stdout) == 2
     if original:
         record["rounds"], matched = audit(args.case, log.read_bytes(), stdout)
-        record["actual_path"] = "relibc" if matched else "unverified"
+        api = "redox_syscall" if package == "acid" else "relibc"
+        record["actual_path"] = api if matched else "unverified"
         ok = ok and matched
         # Only translations reviewed against the original source get a grade.
         reviewed = {"relibc/unistd/write", "relibc/fcntl/create", "relibc/unistd/ftruncate",
