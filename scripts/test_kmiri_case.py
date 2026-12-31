@@ -43,12 +43,25 @@ class Audit(unittest.TestCase):
         self.assertEqual(runner["operation_count"](case, data, nr), 1)
         self.assertEqual(runner["operation_count"](case, data.replace(b"0x4,", b"0x1,"), nr), 0)
 
-    def test_pipe_stdout_is_not_a_pipe_write(self):
-        case = "relibc/unistd/pipe"
-        nr, _ = runner["operations"][case]
-        self.assertEqual(runner["operation_count"](case, WRITE, nr), 0)
-        data = b"[kmiri user] flow 1: syscall 553648132(0x4, 0x1700, 0xc, 0x0, 0x0, 0x0)\n"
-        self.assertEqual(runner["operation_count"](case, data, nr), 1)
+    def test_pipe_requires_the_returned_child_and_parent_eof(self):
+        trace = b"""[kmiri user] flow 2: syscall 65533(0x0)
+Redox fork child runnable pid=5
+[kmiri user] flow 2: 65533 returned 5
+[kmiri user] flow 3: starts, a child
+[kmiri user] flow 3: syscall 553648132(0x4, 0x1700, 0xc, 0x0, 0x0, 0x0)
+[kmiri user] flow 2: 570425347 returned 12
+[kmiri user] flow 2: 570425347 returned 0
+Redox task 5 exited normally
+"""
+        check = runner["fork_transfer"]
+        self.assertTrue(check(trace))
+        self.assertFalse(check(WRITE))
+        for old, new in [(b"pid=5", b"pid=0"), (b"returned 5", b"returned 6"),
+                         (b"flow 3: syscall", b"flow 2: syscall"), (b"0x4,", b"0x1,"),
+                         (b"returned 0", b"returned -9"), (b"task 5", b"task 4"),
+                         (b"starts, a child", b"starts, a program")]:
+            self.assertFalse(check(trace.replace(old, new)))
+        self.assertFalse(check(trace + b"syscall 65534("))
 
     def test_mapping_requires_both_unmaps(self):
         case = "relibc/sys_mman/mmap"
@@ -69,9 +82,9 @@ Redox frames after exit: 277
         for old, new in [(b"-14", b"-9"), (b"deadbeef", b"1700"), (b"flow 0: 553", b"flow 1: 553")]:
             self.assertFalse(audit("acid/efault", trace + trace.replace(old, new), b"")[1])
 
-    def test_partial_and_raw_cases_are_not_complete_libc_translations(self):
+    def test_fork_translation_and_raw_abi_grades(self):
         grade = runner["grade"]
-        self.assertEqual(grade("relibc/unistd/pipe"), "L3")
+        self.assertEqual(grade("relibc/unistd/pipe"), "L1")
         self.assertEqual(grade("acid/efault"), "raw-abi")
         self.assertEqual(grade("os-test/basic/time/clock_gettime"), "L1")
         self.assertEqual(grade("new-case"), "pending")

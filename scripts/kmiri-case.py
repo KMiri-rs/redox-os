@@ -42,7 +42,7 @@ paths = {
     "relibc/unistd/fsync": "fcntl::open redox::openat unistd::fsync redox::fsync unistd::close redox::close",
     "relibc/unistd/ftruncate": "fcntl::creat redox::openat unistd::ftruncate redox::ftruncate unistd::truncate unistd::close redox::close",
     "relibc/unistd/dup": "fcntl::creat fcntl::open unistd::dup redox::fcntl unistd::dup2 redox::dup2 stdio::printf unistd::close",
-    "relibc/unistd/pipe": "unistd::pipe redox::pipe2 unistd::write redox::write unistd::read redox::read stdio::printf",
+    "relibc/unistd/pipe": "unistd::pipe redox::pipe2 unistd::fork redox::fork fork::child unistd::close redox::close unistd::write redox::write unistd::read redox::read stdio::printf",
 }
 
 
@@ -60,6 +60,29 @@ operations = {
     "relibc/unistd/dup": (0x201003DC, 1),
     "relibc/unistd/pipe": (0x21000004, 1),
 }
+
+
+def fork_transfer(body):
+    """Only a fork child can supply this round's pipe payload."""
+    def unique(pattern):
+        values = re.findall(pattern, body, re.M)
+        return values[0] if len(values) == 1 else None
+
+    parent = unique(rb"^\[kmiri user\] flow (\d+): syscall 65533\(")
+    pid = unique(rb"^Redox fork child runnable pid=([1-9]\d*)$")
+    child = unique(rb"^\[kmiri user\] flow (\d+): starts, a child$")
+    if not parent or not pid or not child or parent == child or b"syscall 65534(" in body:
+        return False
+    if unique(rb"^\[kmiri user\] flow (\d+): 65533 returned (\d+)$") != (parent, pid):
+        return False
+    # The interpreter starts a child only at the inherited label with result 0.
+    # A stdout write from printf must not substitute for the child's pipe write.
+    writer = unique(rb"^\[kmiri user\] flow (\d+): syscall 553648132\(0x4, 0x1700, 0xc,")
+    if writer != child or b"Redox task " + pid + b" exited normally\n" not in body:
+        return False
+    parent_reads = re.findall(rb"^\[kmiri user\] flow " + parent +
+                              rb": 570425347 returned (-?\d+)$", body, re.M)
+    return parent_reads[-2:] == [b"12", b"0"]
 
 
 def operation_count(case, body, nr):
@@ -81,8 +104,7 @@ def operation_count(case, body, nr):
     if case == "relibc/sys_mman/mmap" and calls.count(b"536871004") != 2:  # SYS_FUNMAP
         return 0
     if case == "relibc/unistd/pipe":
-        # The parent's printf also writes, but only the child sends 12 bytes on fd 4.
-        return body.count(b"syscall 553648132(0x4, 0x1700, 0xc,")
+        return int(fork_transfer(body))
     return calls.count(str(nr).encode())
 
 
@@ -116,10 +138,8 @@ def grade(case):
     # ACID tests the raw syscall ABI. The L1 translation rubric is for C.
     if case == "acid/efault":
         return "raw-abi"
-    # A cloned descriptor table preserves the data transfer but omits fork.
-    if case == "relibc/unistd/pipe":
-        return "L3"
     reviewed = {
+        "relibc/unistd/pipe",
         "relibc/unistd/write", "relibc/fcntl/create", "relibc/unistd/ftruncate",
         "relibc/unistd/fsync", "relibc/time/gettimeofday", "relibc/unistd/dup",
         "relibc/sys_mman/mmap", "os-test/basic/time/clock_gettime",
