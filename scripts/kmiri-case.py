@@ -112,6 +112,21 @@ def audit(case, data, stdout):
         not r["missing"] and r["kernel"] and r["output_ok"] is not False for r in rounds)
 
 
+def grade(case):
+    # ACID tests the raw syscall ABI. The L1 translation rubric is for C.
+    if case == "acid/efault":
+        return "raw-abi"
+    # A cloned descriptor table preserves the data transfer but omits fork.
+    if case == "relibc/unistd/pipe":
+        return "L3"
+    reviewed = {
+        "relibc/unistd/write", "relibc/fcntl/create", "relibc/unistd/ftruncate",
+        "relibc/unistd/fsync", "relibc/time/gettimeofday", "relibc/unistd/dup",
+        "relibc/sys_mman/mmap", "os-test/basic/time/clock_gettime",
+    }
+    return "L1" if case in reviewed else "pending"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=cases)
@@ -228,10 +243,7 @@ def main():
         api = "redox_syscall" if package == "acid" else "relibc"
         record["actual_path"] = api if matched else "unverified"
         ok = ok and matched
-        # Only translations reviewed against the original source get a grade.
-        reviewed = {"relibc/unistd/write", "relibc/fcntl/create", "relibc/unistd/ftruncate",
-                    "relibc/unistd/fsync", "relibc/time/gettimeofday"}
-        record["audit_level"] = ("L1" if args.case in reviewed else "pending") if ok else None
+        record["audit_level"] = grade(args.case) if ok else None
     record.update(exit_code=code, status="passed" if ok else "failed",
                   timed_out=code == 124, actual=[x.decode().strip() for x in lines if x.startswith(b"Redox ")])
     save()

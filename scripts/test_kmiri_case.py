@@ -69,6 +69,13 @@ Redox frames after exit: 277
         for old, new in [(b"-14", b"-9"), (b"deadbeef", b"1700"), (b"flow 0: 553", b"flow 1: 553")]:
             self.assertFalse(audit("acid/efault", trace + trace.replace(old, new), b"")[1])
 
+    def test_partial_and_raw_cases_are_not_complete_libc_translations(self):
+        grade = runner["grade"]
+        self.assertEqual(grade("relibc/unistd/pipe"), "L3")
+        self.assertEqual(grade("acid/efault"), "raw-abi")
+        self.assertEqual(grade("os-test/basic/time/clock_gettime"), "L1")
+        self.assertEqual(grade("new-case"), "pending")
+
     def test_clock_requires_monotonic_time(self):
         trace = b"""[relibc] time::clock_gettime
 [relibc] redox::clock_gettime
