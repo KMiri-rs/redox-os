@@ -50,6 +50,7 @@ Redox fork child runnable pid=5
 [kmiri user] flow 2: 65533 returned 5
 [kmiri user] flow 3: 65533 returned 0
 [kmiri user] flow 3: syscall 553648132(0x4, 0x1700, 0xc, 0x0, 0x0, 0x0)
+[kmiri user] flow 3: 553648132 returned 12
 [kmiri user] flow 2: 570425347 returned 12
 [kmiri user] flow 2: 570425347 returned 0
 Redox task 5 exited normally
@@ -61,6 +62,7 @@ Redox task 5 exited normally
                          (b"flow 3: syscall", b"flow 2: syscall"), (b"0x4,", b"0x1,"),
                          (b"returned 0", b"returned -9"), (b"task 5", b"task 4"),
                          (b"65533 returned 0", b"starts, a child"),
+                         (b"553648132 returned 12", b"553648132 returned 11"),
                          (b"-> 5", b"-> 6"), (b"570425347 returned 0", b"570425347 returned -9")]:
             self.assertFalse(check(trace.replace(old, new)))
         self.assertFalse(check(trace + b"syscall 65534("))

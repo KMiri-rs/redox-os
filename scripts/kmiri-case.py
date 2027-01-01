@@ -83,6 +83,8 @@ def fork_transfer(body):
     writer = unique(rb"^\[kmiri user\] flow (\d+): syscall 553648132\(0x4, 0x1700, 0xc,")
     if writer != child or b"Redox task " + pid + b" exited normally\n" not in body:
         return False
+    if unique(rb"^\[kmiri user\] flow " + child + rb": 553648132 returned (-?\d+)$") != b"12":
+        return False
     parent_reads = re.findall(rb"^\[kmiri user\] flow " + parent +
                               rb": 570425347 returned (-?\d+)$", body, re.M)
     return parent_reads[-2:] == [b"12", b"0"]
