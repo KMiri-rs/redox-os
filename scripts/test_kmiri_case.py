@@ -67,6 +67,34 @@ Redox task 5 exited normally
             self.assertFalse(check(trace.replace(old, new)))
         self.assertFalse(check(trace + b"syscall 65534("))
 
+    def test_worker_fork_requires_every_pid_and_iteration(self):
+        lines = []
+        for worker in range(1, 5):
+            lines.extend([f"Redox worker {worker} in process 9", "[relibc] pthread::pthread_join"])
+            for iteration in range(3):
+                pid = worker * 10 + iteration
+                lines.extend([
+                    f"[kmiri snapshot] fork {worker} -> {pid}: 10 frames, 50 allocations",
+                    f"[kmiri user] flow {worker}: 65533 returned {pid}",
+                    f"[kmiri user] flow {pid}: 65533 returned 0",
+                    f"[kmiri user] flow {pid}: syscall 65530(0x0, 0x0)",
+                    f"Redox child {pid} exited status=0",
+                    f"Redox waitpid reaped {pid}",
+                    f"[kmiri user] flow {worker}: 65531 returned {pid}",
+                    "[relibc] unistd::usleep",
+                ])
+        trace = ("\n".join(lines) + "\n").encode()
+        check = runner["worker_forks"]
+        self.assertTrue(check(trace))
+        for old, new in [(b"reaped 10", b"reaped 11"), (b"exit", b"fail"),
+                         (b"fork 1 -> 10", b"fork 2 -> 10"), (b"status=0", b"status=1"),
+                         (b"65531 returned 10", b"65531 returned -1")]:
+            self.assertFalse(check(trace.replace(old, new, 1)))
+        data = b"joining threads\n" + b"".join(
+            f"thread {worker} loop {i}\n".encode() for i in range(3) for worker in range(4))
+        self.assertTrue(runner["worker_output"](data))
+        self.assertFalse(runner["worker_output"](data.replace(b"loop 2", b"loop 1", 1)))
+
     def test_mapping_requires_both_unmaps(self):
         case = "relibc/sys_mman/mmap"
         nr, _ = runner["operations"][case]

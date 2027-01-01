@@ -12,7 +12,9 @@ repo = Path(__file__).resolve().parents[1]
 kernel = repo.parent
 acid = "7bac8bcf0f4022f5de4b9ab0cd6dcd306d464f2e"
 sortix = "a9a7b87cc1f3b24e4f42c724ee1bb7f686157134"
+THREAD_FORK = "relibc/pthread/thread_fork"
 cases = {
+    THREAD_FORK: (None, "tests/pthread/thread_fork.c", "four workers, three forks each", "12 children reaped"),
     "acid/efault": (acid, "src/memory.rs", "write fd 1, 0xdeadbeef, 0xfeedface", "EFAULT"),
     "relibc/fcntl/create": (None, "tests/fcntl/create.c", "creat create.out with mode 0755", "write and read back 13 bytes"),
     "relibc/unistd/dup": (None, "tests/unistd/dup.c", "duplicate reader and redirect fd 1", "shared offset and redirected bytes survive close"),
@@ -33,6 +35,7 @@ def git(path, *args):
 # Evidence is generated at the original header and Redox PAL entries.
 # A passing bootstrap alone cannot distinguish a fallback to the old client.
 paths = {
+    THREAD_FORK: "pthread::pthread_create pthread::pthread_join unistd::fork redox::fork unistd::_exit sys_wait::waitpid unistd::usleep stdio::printf",
     "acid/efault": "syscall::syscall3",
     "os-test/basic/time/clock_gettime": "time::clock_gettime redox::clock_gettime",
     "relibc/unistd/write": "unistd::write redox::write",
@@ -49,6 +52,7 @@ paths = {
 # Require the operation under test, not just an unrelated bootstrap syscall.
 # Values follow Redox syscall/src/number.rs.
 operations = {
+    THREAD_FORK: (65533, 12),
     "acid/efault": (0x21000004, 1),
     "os-test/basic/time/clock_gettime": (265, 1),
     "relibc/unistd/write": (0x21000004, 1),
@@ -90,6 +94,39 @@ def fork_transfer(body):
     return parent_reads[-2:] == [b"12", b"0"]
 
 
+def worker_forks(body):
+    """Each actual worker must fork three times and reap its own children."""
+    workers = re.findall(rb"^Redox worker (\d+) in process (\d+)$", body, re.M)
+    if len(workers) != 4 or len(set(t for t, _ in workers)) != 4 or len(set(p for _, p in workers)) != 1:
+        return False
+    pairs = re.findall(rb"^\[kmiri snapshot\] fork (\d+) -> (\d+):", body, re.M)
+    if sorted(w for w, _ in pairs) != sorted([t for t, _ in workers] * 3):
+        return False
+    pids = sorted(p for _, p in pairs)
+    if len(set(pids)) != 12:
+        return False
+    for pattern in (
+        rb"^Redox child (\d+) exited status=0$",
+        rb"^Redox waitpid reaped (\d+)$",
+        rb"^\[kmiri user\] flow \d+: 65533 returned ([1-9]\d*)$",
+        rb"^\[kmiri user\] flow \d+: 65531 returned ([1-9]\d*)$",
+    ):
+        if sorted(re.findall(pattern, body, re.M)) != pids:
+            return False
+    child_flows = re.findall(rb"^\[kmiri user\] flow (\d+): 65533 returned 0$", body, re.M)
+    exits = re.findall(rb"^\[kmiri user\] flow (\d+): syscall 65530\(0x0,", body, re.M)
+    return (len(set(child_flows)) == len(child_flows) == 12 and sorted(child_flows) == sorted(exits)
+            and body.count(b"[relibc] pthread::pthread_join\n") == 4
+            and body.count(b"[relibc] unistd::usleep\n") == 12)
+
+
+def worker_output(data):
+    lines = data.splitlines()
+    return (len(lines) == 13 and lines.count(b"joining threads") == 1
+            and all([line for line in lines if line.startswith(f"thread {i} ".encode())]
+                    == [f"thread {i} loop {j}".encode() for j in range(3)] for i in range(4)))
+
+
 def operation_count(case, body, nr):
     # For raw addresses, match the return on the same user flow. A setup
     # write, another clock or a filetable capability dup is not the probe.
@@ -105,6 +142,8 @@ def operation_count(case, body, nr):
                    + rb"[^\n]+\n\[kmiri user\] flow \1: " + number
                    + rb" returned " + str(result).encode() + rb"$")
         return len(re.findall(pattern, body, re.M))
+    if case == THREAD_FORK:
+        return body.count(b": syscall 65533(") if worker_forks(body) else 0
     calls = re.findall(rb"^\[kmiri user\] flow \d+: syscall (\d+)\(", body, re.M)
     if case == "relibc/sys_mman/mmap" and calls.count(b"536871004") != 2:  # SYS_FUNMAP
         return 0
@@ -128,6 +167,8 @@ def audit(case, data, stdout):
         output_ok = captured == stdout if stdout is not None else None
         if case == "relibc/time/gettimeofday":
             output_ok = re.fullmatch(rb"[0-9]+: [0-9]{1,6}\n", captured) is not None
+        if case == THREAD_FORK:
+            output_ok = worker_output(captured)
         nr, minimum = operations[case]
         # Exclude initial capability setup and calls made before the first ABI hit.
         body = part.partition(prefix)[2]
@@ -162,6 +203,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=900, help="seconds including compilation")
     args = parser.parse_args()
     original = args.libc == "original"
+    if args.case == THREAD_FORK and not original:
+        parser.error("thread_fork requires original relibc")
     if original and args.case not in paths:
         parser.error("no original libc path for this test")
     if args.timeout < 1:
