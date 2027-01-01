@@ -136,6 +136,77 @@ Redox frames after exit: 277
         self.assertTrue(audit(case, trace * 2, b"")[1])
         self.assertFalse(audit(case, trace + trace.replace(b"0x4,", b"0x1,"), b"")[1])
 
+    def test_manifest_loading_and_not_applicable(self):
+        manifest_cases = runner["manifest_cases"]
+        enabled = [c for c in manifest_cases.values() if c.get("runner_enabled")]
+        self.assertEqual(len(enabled), 16)
+        c2rust = [c for c in enabled if c.get("translation") == "c2rust"]
+        self.assertEqual(len(c2rust), 5)
+        self.assertEqual(manifest_cases["relibc/dlfcn"]["audit_level"], "not-applicable")
+        self.assertEqual(runner["grade"]("relibc/dlfcn"), "not-applicable")
+        self.assertEqual(manifest_cases["relibc/math"]["backend_notes"].split()[0], "math_backend=openlibm-c")
+
+    def test_forbidden_entries_reject_failure_branches(self):
+        trace = b"""[relibc] string::strlen
+[relibc] string::strnlen
+[relibc] string::strnlen_s
+[relibc] stdio::printf
+[relibc] redox::write
+""" + (
+            b"[kmiri user] flow 0: syscall 553648132(0x1, 0x1700, 0x3, 0x0, 0x0, 0x0)\n"
+            b"12\n"
+            b"[kmiri user] flow 0: 553648132 returned 3\n"
+        ) * 9 + b"Redox user syscalls OK\nRedox frames after exit: 277\n"
+        expected = b"12\n" * 9
+        self.assertTrue(audit("relibc/string/strlen", trace * 2, expected)[1])
+        bad_exit = trace.replace(b"[relibc] redox::write\n", b"[relibc] redox::write\n[relibc] unistd::_exit\n")
+        self.assertFalse(audit("relibc/string/strlen", trace + bad_exit, expected)[1])
+        bad_puts = trace.replace(b"[relibc] redox::write\n", b"[relibc] redox::write\n[relibc] stdio::puts\n")
+        self.assertFalse(audit("relibc/string/strlen", trace + bad_puts, expected)[1])
+
+    def test_secondary_syscall_and_assert_fail_rejection(self):
+        trace = b"""[relibc] unistd::getpagesize
+[relibc] sys_mman::mmap
+[relibc] redox::mmap
+[relibc] sys_mman::posix_madvise
+[relibc] redox::madvise
+[relibc] sys_mman::munmap
+[relibc] redox::munmap
+[kmiri user] flow 0: syscall 553649028(0x0, 0x1700, 0x20, 0x0, 0x0, 0x0)
+[kmiri user] flow 0: 553649028 returned 8192
+[kmiri user] flow 0: syscall 536871004(0x2000, 0x1000, 0x0, 0x0, 0x0, 0x0)
+[kmiri user] flow 0: 536871004 returned 0
+Redox user syscalls OK
+Redox frames after exit: 277
+"""
+        case = "relibc/sys_mman/posix_madvise"
+        self.assertTrue(audit(case, trace * 2, b"")[1])
+        no_unmap = trace.replace(b"syscall 536871004", b"syscall 1")
+        self.assertFalse(audit(case, trace + no_unmap, b"")[1])
+        assert_hit = trace.replace(b"[relibc] redox::munmap\n", b"[relibc] assert::__assert_fail\n[relibc] redox::munmap\n")
+        self.assertFalse(audit(case, trace + assert_hit, b"")[1])
+
+    def test_snapshot_protocol_roundtrip(self):
+        proto = runpy.run_path(str(Path(__file__).with_name("snapshot_protocol.py")))
+        raw = proto["encode_case_payload"](
+            case_id="relibc/string/strlen",
+            profile="kernel-min",
+            rounds=2,
+            umask=0o022,
+            flags=1,
+            cwd="/tmp/work",
+            stdin=b"abc",
+            argv=["strlen"],
+            envp=["LC_ALL=C"],
+        )
+        decoded = proto["decode_case_payload"](raw)
+        self.assertEqual(decoded["case_id"], "relibc/string/strlen")
+        self.assertEqual(decoded["profile"], "kernel-min")
+        self.assertEqual(decoded["rounds"], 2)
+        self.assertEqual(decoded["argv"], ["strlen"])
+        self.assertEqual(decoded["envp"], ["LC_ALL=C"])
+        self.assertEqual(decoded["stdin"], b"abc")
+
 
 if __name__ == "__main__":
     unittest.main()
