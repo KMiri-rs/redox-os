@@ -82,12 +82,15 @@ Redox task 5 exited normally
                     f"Redox waitpid reaped {pid}",
                     f"[kmiri user] flow {worker}: 65531 returned {pid}",
                     "[relibc] unistd::usleep",
+                    f"[kmiri user] flow {worker}: 162 returned 0",
                 ])
         trace = ("\n".join(lines) + "\n").encode()
         check = runner["worker_forks"]
         self.assertTrue(check(trace))
         for old, new in [(b"reaped 10", b"reaped 11"), (b"exit", b"fail"),
                          (b"fork 1 -> 10", b"fork 2 -> 10"), (b"status=0", b"status=1"),
+                         (b"162 returned 0", b"162 returned -4"),
+                         (b"flow 1: 65531", b"flow 2: 65531"),
                          (b"65531 returned 10", b"65531 returned -1")]:
             self.assertFalse(check(trace.replace(old, new, 1)))
         data = b"joining threads\n" + b"".join(

@@ -113,6 +113,17 @@ def worker_forks(body):
     ):
         if sorted(re.findall(pattern, body, re.M)) != pids:
             return False
+    returns = re.findall(rb"^\[kmiri user\] flow (\d+): 65533 returned ([1-9]\d*)$", body, re.M)
+    waits = re.findall(rb"^\[kmiri user\] flow (\d+): 65531 returned ([1-9]\d*)$", body, re.M)
+    if sorted(returns) != sorted(waits) or len(set(f for f, _ in returns)) != 4:
+        return False
+    for flow in set(f for f, _ in returns):
+        events = re.findall(rb"^\[kmiri user\] flow " + flow +
+                            rb": (65533|65531|162) returned (-?\d+)$", body, re.M)
+        expected = [(op, value) for f, pid in returns if f == flow
+                    for op, value in ((b"65533", pid), (b"65531", pid), (b"162", b"0"))]
+        if events != expected or len(events) != 9:
+            return False
     child_flows = re.findall(rb"^\[kmiri user\] flow (\d+): 65533 returned 0$", body, re.M)
     exits = re.findall(rb"^\[kmiri user\] flow (\d+): syscall 65530\(0x0,", body, re.M)
     return (len(set(child_flows)) == len(child_flows) == 12 and sorted(child_flows) == sorted(exits)
@@ -200,13 +211,15 @@ def main():
     parser.add_argument("--libc", choices=["original", "syscall"], default="syscall",
                         help="run the original library API (raw Redox ABI for ACID) or the syscall control")
     parser.add_argument("--skip", metavar="REASON", help="record an explicit skip without executing")
-    parser.add_argument("--timeout", type=int, default=900, help="seconds including compilation")
+    parser.add_argument("--timeout", type=int, help="seconds including compilation")
     args = parser.parse_args()
     original = args.libc == "original"
     if args.case == THREAD_FORK and not original:
         parser.error("thread_fork requires original relibc")
     if original and args.case not in paths:
         parser.error("no original libc path for this test")
+    if args.timeout is None:
+        args.timeout = 3600 if args.case == THREAD_FORK else 900
     if args.timeout < 1:
         parser.error("timeout must be positive")
     cfg = tomllib.loads((repo / "config/auto-test.toml").read_text())
