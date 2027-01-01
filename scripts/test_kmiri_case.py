@@ -45,9 +45,10 @@ class Audit(unittest.TestCase):
 
     def test_pipe_requires_the_returned_child_and_parent_eof(self):
         trace = b"""[kmiri user] flow 2: syscall 65533(0x0)
+[kmiri snapshot] fork 4 -> 5: 12 frames, 83 allocations
 Redox fork child runnable pid=5
 [kmiri user] flow 2: 65533 returned 5
-[kmiri user] flow 3: starts, a child
+[kmiri user] flow 3: 65533 returned 0
 [kmiri user] flow 3: syscall 553648132(0x4, 0x1700, 0xc, 0x0, 0x0, 0x0)
 [kmiri user] flow 2: 570425347 returned 12
 [kmiri user] flow 2: 570425347 returned 0
@@ -59,7 +60,8 @@ Redox task 5 exited normally
         for old, new in [(b"pid=5", b"pid=0"), (b"returned 5", b"returned 6"),
                          (b"flow 3: syscall", b"flow 2: syscall"), (b"0x4,", b"0x1,"),
                          (b"returned 0", b"returned -9"), (b"task 5", b"task 4"),
-                         (b"starts, a child", b"starts, a program")]:
+                         (b"65533 returned 0", b"starts, a child"),
+                         (b"-> 5", b"-> 6"), (b"570425347 returned 0", b"570425347 returned -9")]:
             self.assertFalse(check(trace.replace(old, new)))
         self.assertFalse(check(trace + b"syscall 65534("))
 

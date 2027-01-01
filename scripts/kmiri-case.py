@@ -42,7 +42,7 @@ paths = {
     "relibc/unistd/fsync": "fcntl::open redox::openat unistd::fsync redox::fsync unistd::close redox::close",
     "relibc/unistd/ftruncate": "fcntl::creat redox::openat unistd::ftruncate redox::ftruncate unistd::truncate unistd::close redox::close",
     "relibc/unistd/dup": "fcntl::creat fcntl::open unistd::dup redox::fcntl unistd::dup2 redox::dup2 stdio::printf unistd::close",
-    "relibc/unistd/pipe": "unistd::pipe redox::pipe2 unistd::fork redox::fork fork::child unistd::close redox::close unistd::write redox::write unistd::read redox::read stdio::printf",
+    "relibc/unistd/pipe": "unistd::pipe redox::pipe2 unistd::fork redox::fork unistd::close redox::close unistd::write redox::write unistd::read redox::read stdio::printf",
 }
 
 
@@ -70,12 +70,15 @@ def fork_transfer(body):
 
     parent = unique(rb"^\[kmiri user\] flow (\d+): syscall 65533\(")
     pid = unique(rb"^Redox fork child runnable pid=([1-9]\d*)$")
-    child = unique(rb"^\[kmiri user\] flow (\d+): starts, a child$")
-    if not parent or not pid or not child or parent == child or b"syscall 65534(" in body:
+    snapshot = unique(rb"^\[kmiri snapshot\] fork \d+ -> (\d+): [1-9]\d* frames, [1-9]\d* allocations$")
+    if not parent or not pid or snapshot != pid or b"syscall 65534(" in body or b"starts, a child" in body:
         return False
-    if unique(rb"^\[kmiri user\] flow (\d+): 65533 returned (\d+)$") != (parent, pid):
+    returns = re.findall(rb"^\[kmiri user\] flow (\d+): 65533 returned (-?\d+)$", body, re.M)
+    if len(returns) != 2 or (parent, pid) not in returns:
         return False
-    # The interpreter starts a child only at the inherited label with result 0.
+    child, result = next((pair for pair in returns if pair[0] != parent), (None, None))
+    if not child or result != b"0":
+        return False
     # A stdout write from printf must not substitute for the child's pipe write.
     writer = unique(rb"^\[kmiri user\] flow (\d+): syscall 553648132\(0x4, 0x1700, 0xc,")
     if writer != child or b"Redox task " + pid + b" exited normally\n" not in body:
